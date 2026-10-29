@@ -426,6 +426,7 @@ def render_gs():
     return_depth_img = data.get('return_depth_img', False)
     return_depth_npz = data.get('return_depth_npz', False)
     render_scale = float(data.get('render_scale', getattr(ARGS, 'render_scale', 1.5)))  # 超采样倍率，1.0=关闭
+    actors = data.get('actors')  # optional billboard pedestrians: [[x, y, z, height, sprite_id], ...]
     
     render_result = gs_render.render_set_one_image(
         [cam_extrinsics],
@@ -434,11 +435,12 @@ def render_gs():
         return_depth_img,
         return_depth_npz,
         render_scale=render_scale,
+        actors=actors,
     )
     
     etime = time.time()
     cost_time = (etime - stime) * 1000
-    print(f'[{scene_id}] render_gs cost time: {cost_time:.2f} ms')
+    print(f'[{scene_id}] render_gs cost time: {cost_time:.2f} ms, actors: {len(actors) if actors else 0}')
     
     if return_depth_img or return_depth_npz:
         import base64
@@ -700,6 +702,8 @@ if __name__ == "__main__":
                         help="启动时预加载的场景ID列表，用逗号分隔")
     parser.add_argument("--render_scale", type=float, default=1.5,
                         help="渲染超采样倍率，1.0=关闭")
+    parser.add_argument("--sprite_dir", type=str, default="",
+                        help="Directory of RGBA pedestrian sprites; enables the 'actors' field of /render_gs")
     
     args = get_combined_args(parser)
     

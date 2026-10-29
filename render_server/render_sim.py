@@ -19,6 +19,7 @@ from utils.general_utils import safe_state
 from argparse import ArgumentParser
 from arguments import ModelParams, PipelineParams, OptimizationParams, get_combined_args
 from scene import GaussianModel
+from actor_gaussians import SpriteBank, with_actors
 import numpy as np
 from plyfile import PlyData, PlyElement
 from dataclasses import dataclass
@@ -225,6 +226,11 @@ class GSRender:
 
             self.pipeline = pipeline
             self.args = args
+
+            # Billboard pedestrians that requests can add to the scene (see actor_gaussians.py).
+            self.sprite_bank = None
+            if getattr(args, "sprite_dir", None):
+                self.sprite_bank = SpriteBank(args.sprite_dir, device=args.device)
             
     def is_point_in_polygons(self, point, polygons: torch.Tensor) -> torch.Tensor:
         """
@@ -325,7 +331,7 @@ class GSRender:
             cv2.imwrite(f"{camera_render_gs_path}/{camera_infos[idx].image_name}.jpg", rendering_np)
         return rendering_np_list
 
-    def render_set_one_image(self, cam_extrinsics, cam_intrinsics, camera_render_gs_path, return_depth_img=False, return_depth_npz=False, render_scale=1.0):
+    def render_set_one_image(self, cam_extrinsics, cam_intrinsics, camera_render_gs_path, return_depth_img=False, return_depth_npz=False, render_scale=1.0, actors=None):
         pipeline = self.pipeline
         background = self.background
         # scene = self.scene
@@ -348,6 +354,9 @@ class GSRender:
             if self.is_point_in_polygons(T_c2w_3[:2], self.polygon_list[i][None]):
                 block_id = i
         gaussians = self.gaussians_list[block_id]
+        if actors:
+            assert args.app_opt_cfg is None, "actors are not supported with appearance optimisation"
+            gaussians = with_actors(gaussians, actors, view.camera_center, self.sprite_bank)
 
         app_color_zero_img_embed = None
         app_color_beta_zero_img_embed = None

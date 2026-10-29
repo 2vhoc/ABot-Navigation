@@ -340,6 +340,7 @@ class GaussianRenderer:
         save_dir: Optional[str] = None,
         image_id: int = 0,
         save_img_idx: Optional[List[int]] = None,
+        actors: Optional[List[List[float]]] = None,
     ) -> List[Image.Image]:
         """Render images at a given 4x4 pose matrix.
 
@@ -353,6 +354,9 @@ class GaussianRenderer:
             image_id: Numeric prefix used when saving images.
             save_img_idx: If set, only images whose index appears in this list
                 are saved to disk.
+            actors: Optional billboard pedestrians to add to the scene, each
+                ``[x, y, z_ground, height, sprite_id]`` in world coordinates
+                (needs a render server started with ``--sprite_dir``).
 
         Returns:
             List of rendered PIL images.
@@ -369,7 +373,7 @@ class GaussianRenderer:
             cam_extrinsics = xyz_euler_trans_gs_colmap(
                 x, y, z, roll, pitch, current_yaw
             )
-            img = self._render_request(cam_extrinsics, scene_id)
+            img = self._render_request(cam_extrinsics, scene_id, actors=actors)
             if img is None:
                 raise RenderFailureError(
                     f"render_at_pose got None from scene={scene_id}, "
@@ -393,6 +397,7 @@ class GaussianRenderer:
         cam_extrinsics: str,
         scene_id: str,
         need_depth: bool = False,
+        actors: Optional[List[List[float]]] = None,
     ) -> Union[
         Optional[Image.Image],
         Tuple[Optional[Image.Image], Optional[Image.Image], Optional[np.ndarray]],
@@ -408,6 +413,8 @@ class GaussianRenderer:
             "return_depth_img": need_depth,
             "return_depth_npz": need_depth,
         }
+        if actors:
+            payload["actors"] = actors
 
         last_error = None
         for attempt in range(self.max_retries + 1):
