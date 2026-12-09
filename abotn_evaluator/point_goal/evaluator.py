@@ -129,6 +129,10 @@ class EvalConfig:
     enable_visualization : bool
         If True, process ``prediction.extra`` for visualization outputs
         (e.g. affordance pixel overlay on rendered images).
+    save_occ_trajectory : bool
+        Whether to draw and save the executed trajectory overlaid on
+        ``occ_map`` (``trajectory_occ_map.png``) inside each task output
+        directory.
     """
 
     render_url: str = "http://127.0.0.1:7001/render_gs"
@@ -144,6 +148,7 @@ class EvalConfig:
     save_render_images: bool = True
     occ_dilation_meters: float = 0.0
     enable_visualization: bool = False
+    save_occ_trajectory: bool = True
 
 
 # Benchmark protocol parameters per evaluation mode. These define what counts
@@ -475,6 +480,15 @@ class PointGoalEvaluator:
                     "metrics": {},
                 }
                 self._save_task_result(result, task_dir)
+                self._save_trajectory_on_occ_map(
+                    episode=episode,
+                    point_path=point_path,
+                    trajectory=trajectory,
+                    goal_xy=goal_xy,
+                    collision_steps=collision_steps,
+                    result=result,
+                    output_dir=task_dir,
+                )
                 return result
 
             cur_dis = self._distance_to_goal(select_pose, goal_xy)
@@ -541,6 +555,15 @@ class PointGoalEvaluator:
                     },
                 }
                 self._save_task_result(result, task_dir)
+                self._save_trajectory_on_occ_map(
+                    episode=episode,
+                    point_path=point_path,
+                    trajectory=trajectory,
+                    goal_xy=goal_xy,
+                    collision_steps=collision_steps,
+                    result=result,
+                    output_dir=task_dir,
+                )
                 return result
 
         # Should not reach here, but just in case
@@ -577,9 +600,12 @@ class PointGoalEvaluator:
         # Target position in local coordinates [front, left]
         cur_pos_xy = last_pose[:2, 3]
         delta_world = goal_xy - cur_pos_xy
+        
         rot_inv = last_pose[:2, :2].T
         delta_local = rot_inv @ delta_world
         target_position = np.array([delta_local[0], delta_local[1]], dtype=np.float32)
+        # target_position = np.array([-delta_local[1], delta_local[0]], dtype=np.float32) # fix: swap [front, left] to [right, front]
+        
 
         # Heading (yaw)
         heading = float(np.arctan2(last_pose[1, 0], last_pose[0, 0]))
@@ -929,6 +955,160 @@ class PointGoalEvaluator:
         serialisable = _make_serialisable(result)
         with open(result_path, "w", encoding="utf-8") as f:
             json.dump(serialisable, f, ensure_ascii=False, indent=2)
+
+    def _save_trajectory_on_occ_map(
+        self,
+        episode: Episode,
+        point_path: List[Dict[str, float]],
+        trajectory: List[np.ndarray],
+        goal_xy: np.ndarray,
+        collision_steps: List[int],
+        result: dict,
+        output_dir: str,
+    ) -> Optional[str]:
+        """Draw the executed and reference trajectories onto ``occ_map`` and save."""
+        if (
+            not self.config.save_occ_trajectory
+            or episode.occ_map is None
+            or episode.meta_data is None
+            or not trajectory
+        ):
+            return None
+
+        try:
+            import cv2
+
+            occ = episode.occ_map
+            if occ.ndim == 2:
+                vis = cv2.cvtColor(occ, cv2.COLOR_GRAY2BGR)
+            else:
+                vis = occ.copy()
+            h, w = vis.shape[:2]
+
+            gt_px = [
+                GaussianScene.convert_actual_to_pixel(
+                    float(p["x"]), float(p["y"]), episode
+                )
+                for p in point_path
+            ]
+            traj_px = [
+                GaussianScene.convert_actual_to_pixel(
+                    float(pose[0, 3]), float(pose[1, 3]), episode
+                )
+                for pose in trajectory
+            ]
+            goal_px = GaussianScene.convert_actual_to_pixel(
+                float(goal_xy[0]), float(goal_xy[1]), episode
+            )
+
+            # GT reference path (green)
+            if len(gt_px) >= 2:
+                cv2.polylines(
+                    vis,
+                    [np.array(gt_px, dtype=np.int32)],
+                    False,
+                    (0, 180, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
+
+            # Executed robot trajectory (blue) + step dots
+            if len(traj_px) >= 2:
+                cv2.polylines(
+                    vis,
+                    [np.array(traj_px, dtype=np.int32)],
+                    False,
+                    (255, 80, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
+            for pt in traj_px:
+                cv2.circle(vis, pt, 2, (255, 140, 0), -1)
+
+            # Collision segments and impact points (red)
+            for s in collision_steps:
+                if 0 <= s and s + 1 < len(traj_px):
+                    cv2.line(
+                        vis, traj_px[s], traj_px[s + 1], (0, 0, 255), 3, cv2.LINE_AA
+                    )
+                    cv2.circle(vis, traj_px[s + 1], 5, (0, 0, 255), 2)
+
+            # Start marker (bright green with dark outline)
+            cv2.circle(vis, traj_px[0], 6, (0, 220, 0), -1)
+            cv2.circle(vis, traj_px[0], 6, (0, 0, 0), 1)
+
+            # Goal marker (red with dark outline) and arrival-threshold ring (magenta)
+            cv2.circle(vis, goal_px, 6, (0, 0, 220), -1)
+            cv2.circle(vis, goal_px, 6, (0, 0, 0), 1)
+            mpp = episode.get_meter_per_pixel()
+            if mpp is not None and mpp > 0:
+                r_px = max(2, int(round(self.config.arrive_threshold / mpp)))
+                cv2.circle(vis, goal_px, r_px, (180, 0, 220), 1, cv2.LINE_AA)
+
+            # Crop around all plotted points with margin + minimum HUD size
+            all_pts = np.array(gt_px + traj_px + [goal_px], dtype=np.int32)
+            margin = 80
+            x0 = max(0, int(all_pts[:, 0].min()) - margin)
+            y0 = max(0, int(all_pts[:, 1].min()) - margin)
+            x1 = min(w, int(all_pts[:, 0].max()) + margin)
+            y1 = min(h, int(all_pts[:, 1].max()) + margin)
+
+            min_w = min(w, 420)
+            min_h = min(h, 240)
+            if x1 - x0 < min_w:
+                cx = (x0 + x1) // 2
+                x0 = max(0, min(w - min_w, cx - min_w // 2))
+                x1 = min(w, x0 + min_w)
+            if y1 - y0 < min_h:
+                cy = (y0 + y1) // 2
+                y0 = max(0, min(h - min_h, cy - min_h // 2))
+                y1 = min(h, y0 + min_h)
+
+            crop = vis[y0:y1, x0:x1].copy()
+            if crop.size == 0:
+                crop = vis.copy()
+
+            # Translucent top-left HUD bar
+            banner_h = min(44, crop.shape[0])
+            if banner_h > 0:
+                crop[:banner_h] = (crop[:banner_h].astype(np.float32) * 0.35).astype(
+                    np.uint8
+                )
+            d2g = result.get("distance_to_goal", 0.0)
+            d2g_str = f"{float(d2g):.2f}m" if isinstance(d2g, (int, float)) else str(d2g)
+            line1 = (
+                f"{episode.episode_id}/{result.get('task_id', '')} | "
+                f"status={result.get('status', '')} | ok={result.get('success', False)} | "
+                f"steps={result.get('steps', 0)} | d2g={d2g_str} | coll={len(collision_steps)}"
+            )
+            line2 = "Green=GT  Blue=Pred  Red=Collision  Magenta=GoalZone"
+            cv2.putText(
+                crop,
+                line1,
+                (8, 17),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                crop,
+                line2,
+                (8, 36),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                (220, 220, 220),
+                1,
+                cv2.LINE_AA,
+            )
+
+            save_path = os.path.join(output_dir, "trajectory_occ_map.png")
+            cv2.imwrite(save_path, crop)
+            return save_path
+        except Exception as exc:
+            print(f"[PointGoal] failed to save trajectory occ_map: {exc}")
+            return None
 
     # ------------------------------------------------------------------
     # Result saving helpers end here; aggregation is handled by metrics.py
